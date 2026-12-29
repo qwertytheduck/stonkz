@@ -12,7 +12,7 @@ BASE_URL = os.environ.get("APCA_API_BASE_URL", "https://paper-api.alpaca.markets
 DATA_URL = os.environ.get("APCA_DATA_BASE_URL", "https://data.alpaca.markets").rstrip("/")
 DRY_RUN = os.environ.get("DRY_RUN", "true").lower() == "true"
 ALLOW_LIVE = os.environ.get("ALLOW_LIVE_TRADING", "false").lower() == "true"
-FLATTEN_AT_CLOSE = os.environ.get("FLATTEN_AT_CLOSE", "false").lower() == "true"
+FLATTEN_AT_CLOSE = os.environ.get("FLATTEN_AT_CLOSE", "true").lower() == "true"
 FLATTEN_MINUTES_BEFORE_CLOSE = int(os.environ.get("FLATTEN_MINUTES_BEFORE_CLOSE", "10"))
 LOG_PATH = os.environ.get("BOT_LOG_PATH", "stonkz_runs.jsonl")
 
@@ -22,7 +22,6 @@ MAX_ORDER_USD = float(os.environ.get("MAX_ORDER_USD", "400.00"))
 MAX_BOT_SHARES = int(os.environ.get("MAX_BOT_SHARES", "1"))
 BUY_BELOW = float(os.environ.get("BUY_BELOW", "340.00"))
 
-# Asymmetric risk-reward defaults (adjust after backtesting / paper trials)
 TAKE_PROFIT_PCT = float(os.environ.get("TAKE_PROFIT_PCT", "0.025"))  # +2.5%
 STOP_LOSS_PCT = float(os.environ.get("STOP_LOSS_PCT", "0.015"))      # -1.5%
 TIME_IN_FORCE = os.environ.get("TIME_IN_FORCE", "day").lower()        # "day" or "gtc"
@@ -79,6 +78,23 @@ def get_position_qty(symbol):
     return float(resp.json()["qty"])
 
 
+def order_client_id_exists(client_order_id):
+    try:
+        resp = requests.get(
+            f"{BASE_URL}/v2/orders:by_client_order_id",
+            headers=HEADERS,
+            params={"client_order_id": client_order_id},
+            timeout=10,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Failed client_order_id check for {client_order_id}: {exc}") from exc
+
+    if resp.status_code == 404:
+        return False
+    resp.raise_for_status()
+    return True
+
+
 def parse_iso(ts):
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
@@ -95,7 +111,7 @@ def warn_24h_cashflow(symbol):
         f"{BASE_URL}/v2/orders",
         params={"status": "closed", "symbols": symbol, "after": after_time, "limit": 500},
     )
-    buys = sells = fills = 0.0
+    buys = sells = 0.0
     count = 0
     for o in orders:
         fq = float(o.get("filled_qty") or 0)
@@ -223,6 +239,10 @@ def main():
     bucket = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
     client_order_id = make_client_order_id(SYMBOL, bucket, price)
 
+    if order_client_id_exists(client_order_id):
+        log_event("SKIP", reason="duplicate_client_order_id", client_order_id=client_order_id)
+        return
+
     payload = {
         "symbol": SYMBOL,
         "qty": str(QTY),
@@ -241,7 +261,18 @@ def main():
         return
 
     status, order = request_json("POST", f"{BASE_URL}/v2/orders", payload=payload, retries=1)
-    log_event("ORDER_SENT", status=status, order_id=order.get("id"), client_order_id=client_order_id)
+    order_id = order.get("id")
+    log_event("ORDER_SENT", status=status, order_id=order_id, client_order_id=client_order_id)
+
+    if order_id:
+        _, check = request_json("GET", f"{BASE_URL}/v2/orders/{order_id}", retries=2)
+        log_event(
+            "ORDER_CHECK",
+            order_id=order_id,
+            status=check.get("status"),
+            filled_qty=check.get("filled_qty"),
+            filled_avg_price=check.get("filled_avg_price"),
+        )
 
 
 if __name__ == "__main__":
